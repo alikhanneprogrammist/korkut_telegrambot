@@ -12,8 +12,8 @@ Result URL в кабинете Robokassa:
 Метод: POST
 """
 
-import asyncio
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict
 
@@ -25,12 +25,17 @@ from telegram import Bot
 from config import (
     TELEGRAM_TOKEN,
     DATABASE_URL,
-    CHANNEL_LINK,
     ROBOKASSA_TEST_MODE,
     RENEWAL_PERIOD_DAYS,
     RECURRING_LEAD_DAYS,
 )
-from bot import verify_payment_signature, TEXTS, build_after_payment_keyboard
+from bot import (
+    verify_payment_signature,
+    TEXTS,
+    build_after_payment_keyboard,
+    LINK_TTL_SECONDS,
+    utc_now,
+)
 from database import Database
 
 load_dotenv()
@@ -51,32 +56,25 @@ db.init_database()
 
 bot = Bot(token=TELEGRAM_TOKEN)
 
-app = FastAPI(title="Robokassa Webhook", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    mode = "ТЕСТОВЫЙ" if ROBOKASSA_TEST_MODE else "БОЕВОЙ"
+    logger.info("🚀 Robokassa webhook запущен (%s)", mode)
+    yield
+
+
+app = FastAPI(title="Robokassa Webhook", version="1.0.0", lifespan=lifespan)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
     """
-    Приводит datetime к aware UTC.
-    Если из БД пришёл naive datetime, считаем его UTC.
+    Приводит datetime к наивному UTC — в том же виде, в каком он лежит в БД
+    (колонки TIMESTAMP без часового пояса).
     """
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-async def delete_message_later(chat_id: int, message_id: int, delay_seconds: int = 300):
-    """Отложенное удаление сообщения с ссылкой, чтобы нельзя было использовать её позже."""
-    await asyncio.sleep(delay_seconds)
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception as e:
-        logger.warning("Не удалось удалить сообщение %s:%s: %s", chat_id, message_id, e)
-
-
-@app.on_event("startup")
-async def on_startup():
-    mode = "ТЕСТОВЫЙ" if ROBOKASSA_TEST_MODE else "БОЕВОЙ"
-    logger.info("🚀 Robokassa webhook запущен (%s)", mode)
+        return dt
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _form_to_dict(form_data) -> Dict[str, str]:
@@ -146,10 +144,19 @@ async def robokassa_result(request: Request):
             detail="bad numeric fields",
         )
 
-    # Идемпотентность: если платёж уже записан — просто отвечаем OK
-    if db.payment_exists(inv_id_int):
+    # Идемпотентность: запись платежа идёт ПЕРВОЙ и служит блокировкой.
+    # Robokassa ретраит Result URL, и раньше два колбэка успевали пройти
+    # проверку "платежа ещё нет" до записи — подписка продлевалась дважды.
+    claimed = db.claim_payment(
+        user_id=user_id_int,
+        amount=amount_float,
+        currency="KZT",
+        inv_id=inv_id_int,
+        raw_payload=payload,
+    )
+    if not claimed:
         logger.info(
-            "Duplicate ResultURL ignored (payment exists): user=%s inv_id=%s",
+            "Duplicate ResultURL ignored (payment already claimed): user=%s inv_id=%s",
             user_id,
             inv_id,
         )
@@ -157,7 +164,7 @@ async def robokassa_result(request: Request):
 
     period_days = RENEWAL_PERIOD_DAYS or 30
     recurring_lead_days = RECURRING_LEAD_DAYS or 1
-    now_dt = datetime.now(timezone.utc)
+    now_dt = utc_now()
 
     existing = db.get_subscription(user_id_int)
 
@@ -233,24 +240,28 @@ async def robokassa_result(request: Request):
                 new_expires_at,
             )
 
-    # Пишем платёж после успешной обработки
-    db.add_payment(
-        user_id=user_id_int,
-        amount=amount_float,
-        currency="KZT",
-        invoice_payload=f"robokassa_{inv_id}",
-        inv_id=inv_id_int,
-        raw_payload=payload,
-    )
+    # Платёж уже записан выше (claim_payment), повторная вставка не нужна.
+
+    # Оплата пришла — снимаем напоминания воронки, чтобы они не догнали клиента.
+    db.cancel_jobs(user_id_int, "retarget_")
 
     # Отправляем пользователю ссылку на канал и управление автоплатежом
     try:
         msg = await bot.send_message(
             chat_id=user_id_int,
-            text=TEXTS["after_payment"].format(channel_link=CHANNEL_LINK),
+            text=TEXTS["after_payment"],
             reply_markup=build_after_payment_keyboard(),
         )
-        asyncio.create_task(delete_message_later(user_id_int, msg.message_id))
+        # Удаление ставим в общую очередь задач: процесс бота выполнит его даже,
+        # если контейнер перезапустится (asyncio-таймер этого не переживал).
+        # kind несёт message_id, чтобы несколько удалений для одного пользователя
+        # не вытесняли друг друга по уникальному индексу (kind, user_id).
+        db.schedule_job(
+            kind=f"del_msg:{msg.message_id}",
+            user_id=user_id_int,
+            run_at=utc_now() + timedelta(seconds=LINK_TTL_SECONDS),
+            payload={"chat_id": user_id_int, "message_id": msg.message_id},
+        )
     except Exception as e:
         logger.warning("Не удалось отправить сообщение пользователю %s: %s", user_id, e)
 

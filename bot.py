@@ -1,16 +1,15 @@
 """
-Telegram бот для приёма платежей через Robokassa
-Воронка продаж для ипотечного канала
+Telegram бот для приёма платежей через Robokassa.
+Воронка продаж для закрытого канала Korkut Ipoteka.
 
-Использует библиотеку: https://github.com/byBenPuls/robokassa
-Установка: pip install robokassa
+Платёжные ссылки и рекуррентные списания собираются вручную по документации
+Robokassa (хост auth.robokassa.kz), сторонний SDK не используется.
 """
 
 import logging
 import hashlib
 import urllib.parse
-import time
-from datetime import datetime, timedelta, time as dt_time
+from datetime import datetime, timedelta, timezone, time as dt_time
 from pathlib import Path
 from typing import Optional
 
@@ -29,8 +28,6 @@ from telegram.ext import (
     ChatJoinRequestHandler,
     filters,
 )
-
-from robokassa import Robokassa, HashAlgorithm
 
 from database import Database
 from config import (
@@ -62,6 +59,9 @@ BASE_DIR = Path(__file__).resolve().parent
 WELCOME_IMAGE_PATH = BASE_DIR / "приветсвие.jpeg"
 PROGRAM_IMAGE_PATH = BASE_DIR / "основная фото.jpeg"
 
+# Сколько живёт сообщение со ссылкой на канал, прежде чем бот его удалит.
+LINK_TTL_SECONDS = 300
+
 
 class DropGetUpdatesFilter(logging.Filter):
     """Убирает шумные polling-логи Telegram getUpdates."""
@@ -78,7 +78,6 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("httpx").addFilter(DropGetUpdatesFilter())
 
-robokassa_client: Optional[Robokassa] = None
 ADMIN_SET = set(ADMIN_IDS or [])
 
 TEXTS = {
@@ -194,48 +193,39 @@ Korkut ipoteka — про спокойную и уверенную работу.
 }
 
 
-def init_robokassa() -> Optional[Robokassa]:
-    """Инициализация клиента Robokassa"""
-    if not all([ROBOKASSA_MERCHANT_LOGIN, ROBOKASSA_PASSWORD_1, ROBOKASSA_PASSWORD_2]):
-        logger.error("Не все параметры Robokassa настроены!")
-        return None
-
-    return Robokassa(
-        merchant_login=ROBOKASSA_MERCHANT_LOGIN,
-        password1=ROBOKASSA_PASSWORD_1,
-        password2=ROBOKASSA_PASSWORD_2,
-        is_test=ROBOKASSA_TEST_MODE,
-        algorithm=HashAlgorithm.md5,
-    )
+# Единая конвенция времени:
+# в БД колонки TIMESTAMP без tz, и хранится там ВСЕГДА наивный UTC.
+# Все сравнения делаем в наивном UTC (не зависит от TZ контейнера),
+# а пользователю показываем время, переведённое в TIMEZONE (Алматы).
+def utc_now() -> datetime:
+    """Текущее время как наивный UTC — в том же виде, в каком лежит в БД."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def _now_for(dt: datetime) -> datetime:
-    """Текущее время с учётом tzinfo dt (если есть)."""
-    return datetime.now(dt.tzinfo) if getattr(dt, "tzinfo", None) else datetime.now()
-
-
-def _to_local_naive(dt: datetime) -> datetime:
-    """Привести datetime к локальному наивному формату для безопасных сравнений."""
+def _to_utc_naive(dt: Optional[datetime]) -> Optional[datetime]:
+    """Привести значение из БД к наивному UTC для безопасных сравнений."""
     if dt is None:
-        return dt
+        return None
     if getattr(dt, "tzinfo", None):
-        return dt.astimezone(TIMEZONE).replace(tzinfo=None)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
 
 
 def is_subscription_active(subscription: Optional[dict]) -> bool:
-    """Проверка активности подписки с учётом tzinfo."""
+    """Проверка активности подписки."""
     if not subscription:
         return False
-    expires_at = subscription.get("expires_at")
+    expires_at = _to_utc_naive(subscription.get("expires_at"))
     if not expires_at:
         return False
-    return expires_at > _now_for(expires_at)
+    return expires_at > utc_now()
 
 
 def format_expires_at(expires_at: datetime) -> str:
-    """Форматирование даты истечения подписки."""
-    return expires_at.strftime('%d.%m.%Y %H:%M')
+    """Дата истечения подписки в часовом поясе пользователя (Алматы)."""
+    expires_at = _to_utc_naive(expires_at)
+    local = pytz.utc.localize(expires_at).astimezone(TIMEZONE)
+    return local.strftime('%d.%m.%Y %H:%M')
 
 
 def describe_subscription(subscription: dict) -> str:
@@ -253,34 +243,21 @@ def describe_subscription(subscription: dict) -> str:
     )
 
 
-async def delete_message_job(context: ContextTypes.DEFAULT_TYPE):
-    """Удалить сообщение по расписанию."""
-    data = context.job.data or {}
-    chat_id = data.get("chat_id")
-    message_id = data.get("message_id")
-    if not chat_id or not message_id:
-        return
-    try:
-        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception as e:
-        logger.warning("Не удалось удалить сообщение %s:%s: %s", chat_id, message_id, e)
-
-
 def schedule_message_deletion(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
     message_id: int,
-    delay_seconds: int = 300,
+    delay_seconds: int = LINK_TTL_SECONDS,
 ):
-    """Поставить задачу на удаление сообщения с ссылкой."""
-    if not context or not getattr(context, "application", None):
-        return
-    job_queue = context.application.job_queue
-    job_queue.run_once(
-        delete_message_job,
-        when=timedelta(seconds=delay_seconds),
-        data={"chat_id": chat_id, "message_id": message_id},
-        name=f"del_msg_{chat_id}_{message_id}",
+    """
+    Поставить задачу на удаление сообщения со ссылкой.
+    Задача живёт в БД, а не в памяти, поэтому переживает рестарт контейнера.
+    """
+    db.schedule_job(
+        kind=f"del_msg:{message_id}",
+        user_id=chat_id,
+        run_at=utc_now() + timedelta(seconds=delay_seconds),
+        payload={"chat_id": chat_id, "message_id": message_id},
     )
 
 
@@ -289,7 +266,7 @@ async def reply_with_cleanup(
     context: ContextTypes.DEFAULT_TYPE,
     text: str,
     reply_markup=None,
-    delete_after: int = 300,
+    delete_after: int = LINK_TTL_SECONDS,
 ):
     msg = await message_obj.reply_text(text, reply_markup=reply_markup)
     schedule_message_deletion(context, msg.chat_id, msg.message_id, delete_after)
@@ -301,7 +278,7 @@ async def bot_send_with_cleanup(
     chat_id: int,
     text: str,
     reply_markup=None,
-    delete_after: int = 300,
+    delete_after: int = LINK_TTL_SECONDS,
 ):
     msg = await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
     schedule_message_deletion(context, chat_id, msg.message_id, delete_after)
@@ -538,8 +515,11 @@ async def funnel_want(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    if not user:
-        logger.warning("Сообщение без effective_user, update_id=%s", getattr(update, "update_id", None))
+    # Хендлер срабатывает и на отредактированные сообщения, где update.message = None,
+    # поэтому берём effective_message.
+    message = update.effective_message
+    if not user or not message or not message.text:
+        logger.warning("Сообщение без текста или отправителя, update_id=%s", getattr(update, "update_id", None))
         return
 
     subscription = db.get_subscription(user.id)
@@ -550,14 +530,14 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         await reply_with_cleanup(
-            update.message,
+            message,
             context,
             "У тебя есть активная подписка! Вот ссылка на канал 👇",
             reply_markup=reply_markup,
         )
         return
 
-    db.save_user_question(user.id, update.message.text)
+    db.save_user_question(user.id, message.text)
     db.update_user_state(user.id, user.username or user.first_name, "question_answered")
 
     keyboard = [
@@ -566,7 +546,7 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await update.message.reply_text(
+    await message.reply_text(
         TEXTS["questions_reply"],
         reply_markup=reply_markup
     )
@@ -576,10 +556,7 @@ async def send_payment_block(query, context: ContextTypes.DEFAULT_TYPE, text: st
     user = query.from_user
     db.update_user_state(user.id, user.username or user.first_name, "payment")
 
-    inv_id = int(time.time() * 1000) % 2147483647
-    context.user_data["pending_inv_id"] = inv_id
-    context.user_data["pending_amount"] = SUBSCRIPTION_PRICE
-
+    inv_id = db.next_invoice_id()
     description = "Подписка на канал Korkut Ipoteka"
 
     try:
@@ -620,11 +597,7 @@ async def funnel_offer_agreement(update: Update, context: ContextTypes.DEFAULT_T
     await send_payment_block(
         query,
         context,
-        TEXTS["offer_agreement"].format(
-            price=SUBSCRIPTION_PRICE,
-            offer_url=OFFER_AGREEMENT_URL,
-            privacy_url=PRIVACY_POLICY_URL,
-        )
+        TEXTS["offer_agreement"].format(price=SUBSCRIPTION_PRICE)
     )
 
 
@@ -639,25 +612,7 @@ async def funnel_confirm_offer(update: Update, context: ContextTypes.DEFAULT_TYP
     await send_payment_block(
         query,
         context,
-        TEXTS["offer_agreement"].format(
-            price=SUBSCRIPTION_PRICE,
-            offer_url=OFFER_AGREEMENT_URL,
-            privacy_url=PRIVACY_POLICY_URL,
-        )
-    )
-
-
-async def funnel_payment_after_offer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-
-    await send_payment_block(
-        query,
-        context,
-        TEXTS["offer_agreement"].format(
-            price=SUBSCRIPTION_PRICE,
-            offer_url=OFFER_AGREEMENT_URL,
-            privacy_url=PRIVACY_POLICY_URL,
-        )
+        TEXTS["offer_agreement"].format(price=SUBSCRIPTION_PRICE)
     )
 
 
@@ -675,7 +630,7 @@ async def funnel_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await query.message.reply_text(
-        TEXTS["details"].format(price=SUBSCRIPTION_PRICE),
+        TEXTS["details"],
         reply_markup=reply_markup
     )
 
@@ -724,50 +679,33 @@ async def funnel_doubt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await query.message.reply_text(
-        TEXTS["details"].format(price=SUBSCRIPTION_PRICE),
+        TEXTS["details"],
         reply_markup=reply_markup
     )
 
 
+# Шаги ретаргетинга: kind задачи -> (задержка, ключ текста, клавиатура)
+RETARGET_STEPS = {
+    "retarget_24h": timedelta(hours=24),
+    "retarget_48h": timedelta(hours=48),
+    "retarget_72h": timedelta(hours=72),
+}
+
+
 def schedule_retargeting(context: ContextTypes.DEFAULT_TYPE, user_id: int):
-    jobs_to_remove = [
-        job for job in context.job_queue.jobs()
-        if job.name and job.name.startswith(f"retarget_{user_id}_")
-    ]
-    for job in jobs_to_remove:
-        job.schedule_removal()
-
-    context.job_queue.run_once(
-        send_retarget_24h,
-        when=timedelta(hours=24),
-        data=user_id,
-        name=f"retarget_{user_id}_24h"
-    )
-
-    context.job_queue.run_once(
-        send_retarget_48h,
-        when=timedelta(hours=48),
-        data=user_id,
-        name=f"retarget_{user_id}_48h"
-    )
-
-    context.job_queue.run_once(
-        send_retarget_72h,
-        when=timedelta(hours=72),
-        data=user_id,
-        name=f"retarget_{user_id}_72h"
-    )
-
+    """
+    Запланировать напоминания 24/48/72ч.
+    Задачи лежат в БД, поэтому переживают рестарт контейнера — раньше вся воронка
+    ретаргетинга молча пропадала при каждом перезапуске.
+    """
+    now = utc_now()
+    for kind, delay in RETARGET_STEPS.items():
+        db.schedule_job(kind=kind, user_id=user_id, run_at=now + delay)
     logger.info("Запланирован ретаргетинг для пользователя %s", user_id)
 
 
 def cancel_retargeting(context: ContextTypes.DEFAULT_TYPE, user_id: int):
-    jobs_to_remove = [
-        job for job in context.job_queue.jobs()
-        if job.name and job.name.startswith(f"retarget_{user_id}_")
-    ]
-    for job in jobs_to_remove:
-        job.schedule_removal()
+    db.cancel_jobs(user_id, "retarget_")
     logger.info("Отменён ретаргетинг для пользователя %s", user_id)
 
 
@@ -781,67 +719,65 @@ def build_after_payment_keyboard(include_offer: bool = False) -> InlineKeyboardM
     return InlineKeyboardMarkup(keyboard)
 
 
-async def send_retarget_24h(context: ContextTypes.DEFAULT_TYPE):
-    user_id = context.job.data
-    subscription = db.get_subscription(user_id)
-    if is_subscription_active(subscription):
-        return
+def _retarget_keyboard(kind: str) -> InlineKeyboardMarkup:
+    if kind == "retarget_48h":
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("Да, вступить", callback_data="funnel_offer_agreement")],
+            [InlineKeyboardButton("Сомневаюсь", callback_data="funnel_doubt")],
+        ])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Оформить подписку", callback_data="funnel_offer_agreement")]
+    ])
 
-    keyboard = [[InlineKeyboardButton("Оформить подписку", callback_data="funnel_offer_agreement")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+
+async def _run_retarget_step(context: ContextTypes.DEFAULT_TYPE, kind: str, user_id: int):
+    """Отправить один шаг ретаргетинга, если человек так и не оформил подписку."""
+    if is_subscription_active(db.get_subscription(user_id)):
+        return
 
     try:
         await context.bot.send_message(
             chat_id=user_id,
-            text=TEXTS["retarget_24h"],
-            reply_markup=reply_markup
+            text=TEXTS[kind],
+            reply_markup=_retarget_keyboard(kind),
         )
-        logger.info("Отправлено напоминание 24ч пользователю %s", user_id)
+        logger.info("Отправлено напоминание %s пользователю %s", kind, user_id)
     except Exception as e:
-        logger.warning("Не удалось отправить напоминание 24ч пользователю %s: %s", user_id, e)
+        logger.warning("Не удалось отправить напоминание %s пользователю %s: %s", kind, user_id, e)
 
 
-async def send_retarget_48h(context: ContextTypes.DEFAULT_TYPE):
-    user_id = context.job.data
-    subscription = db.get_subscription(user_id)
-    if is_subscription_active(subscription):
+async def process_scheduled_jobs(context: ContextTypes.DEFAULT_TYPE):
+    """
+    Воркер очереди отложенных задач из БД.
+    Выполняет и ретаргетинг, и удаление сообщений со ссылками (в том числе те,
+    что поставил процесс вебхука после успешной оплаты).
+    """
+    try:
+        jobs = db.claim_due_jobs(utc_now())
+    except Exception as e:
+        logger.error("Не удалось получить отложенные задачи: %s", e)
         return
 
-    keyboard = [
-        [InlineKeyboardButton("Да, вступить", callback_data="funnel_offer_agreement")],
-        [InlineKeyboardButton("Сомневаюсь", callback_data="funnel_doubt")],
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    for job in jobs:
+        kind = job["kind"]
+        user_id = job["user_id"]
+        payload = job.get("payload") or {}
 
-    try:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=TEXTS["retarget_48h"],
-            reply_markup=reply_markup
-        )
-        logger.info("Отправлено напоминание 48ч пользователю %s", user_id)
-    except Exception as e:
-        logger.warning("Не удалось отправить напоминание 48ч пользователю %s: %s", user_id, e)
-
-
-async def send_retarget_72h(context: ContextTypes.DEFAULT_TYPE):
-    user_id = context.job.data
-    subscription = db.get_subscription(user_id)
-    if is_subscription_active(subscription):
-        return
-
-    keyboard = [[InlineKeyboardButton("Оформить подписку", callback_data="funnel_offer_agreement")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    try:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=TEXTS["retarget_72h"],
-            reply_markup=reply_markup
-        )
-        logger.info("Отправлено напоминание 72ч пользователю %s", user_id)
-    except Exception as e:
-        logger.warning("Не удалось отправить напоминание 72ч пользователю %s: %s", user_id, e)
+        try:
+            if kind in RETARGET_STEPS:
+                await _run_retarget_step(context, kind, user_id)
+            elif kind.startswith("del_msg"):
+                chat_id = payload.get("chat_id", user_id)
+                message_id = payload.get("message_id")
+                if message_id:
+                    try:
+                        await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
+                    except Exception as e:
+                        logger.warning("Не удалось удалить сообщение %s:%s: %s", chat_id, message_id, e)
+            else:
+                logger.warning("Неизвестный тип отложенной задачи: %s", kind)
+        except Exception as e:
+            logger.exception("Ошибка при выполнении задачи %s для %s: %s", kind, user_id, e)
 
 
 async def check_payment_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -878,7 +814,7 @@ async def confirm_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Неверный формат параметров")
         return
 
-    expires_at = datetime.now() + timedelta(days=RENEWAL_PERIOD_DAYS)
+    expires_at = utc_now() + timedelta(days=RENEWAL_PERIOD_DAYS)
     next_charge_at = expires_at - timedelta(days=RECURRING_LEAD_DAYS)
 
     db.add_subscription(
@@ -907,14 +843,14 @@ async def confirm_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ Оплата подтверждена!\n\n"
         f"👤 Пользователь: {target_user_id}\n"
         f"🧾 Заказ: #{inv_id}\n"
-        f"📅 Подписка до: {expires_at.strftime('%d.%m.%Y %H:%M')}"
+        f"📅 Подписка до: {format_expires_at(expires_at)}"
     )
 
     try:
         await bot_send_with_cleanup(
             context,
             target_user_id,
-            TEXTS["after_payment"].format(channel_link=CHANNEL_LINK),
+            TEXTS["after_payment"],
             reply_markup=build_after_payment_keyboard(),
         )
     except Exception as e:
@@ -1100,10 +1036,7 @@ async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     db.update_user_state(user.id, user.username or user.first_name, "offer_agreement")
 
-    inv_id = int(time.time() * 1000) % 2147483647
-    context.user_data["pending_inv_id"] = inv_id
-    context.user_data["pending_amount"] = SUBSCRIPTION_PRICE
-
+    inv_id = db.next_invoice_id()
     description = "Подписка на канал Korkut Ipoteka"
 
     try:
@@ -1123,11 +1056,7 @@ async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup = InlineKeyboardMarkup(keyboard)
 
         await update.message.reply_text(
-            TEXTS["offer_agreement"].format(
-                price=SUBSCRIPTION_PRICE,
-                offer_url=OFFER_AGREEMENT_URL,
-                privacy_url=PRIVACY_POLICY_URL,
-            ),
+            TEXTS["offer_agreement"].format(price=SUBSCRIPTION_PRICE),
             reply_markup=reply_markup
         )
 
@@ -1172,7 +1101,7 @@ async def check_subscription_cmd(update: Update, context: ContextTypes.DEFAULT_T
             reply_markup = InlineKeyboardMarkup(keyboard)
 
             await update.message.reply_text(
-                f"❌ Твоя подписка истекла {expires_at.strftime('%d.%m.%Y %H:%M')}\n\n"
+                f"❌ Твоя подписка истекла {format_expires_at(expires_at)}\n\n"
                 f"Нажми кнопку ниже, чтобы продлить 👇",
                 reply_markup=reply_markup
             )
@@ -1240,6 +1169,12 @@ TIMEZONE = pytz.timezone("Asia/Almaty")
 RECURRING_LEAD_TIME = timedelta(days=RECURRING_LEAD_DAYS)
 RECURRING_RETRY_DELAY = timedelta(days=RECURRING_RETRY_DAYS)
 
+# За сколько дней предупреждать о предстоящем автосписании.
+WARN_BEFORE_CHARGE_DAYS = 3
+
+# Сколько доступ сохраняется после истечения, пока идут повторные попытки списания.
+RECURRING_GRACE = RECURRING_RETRY_DELAY * RECURRING_MAX_FAILURES
+
 
 async def perform_recurring_charge(
     user_id: int,
@@ -1296,7 +1231,7 @@ async def process_recurring_charges(context: ContextTypes.DEFAULT_TYPE):
     - если pending уже есть, новый recurring не создаём
     - expires_at не трогаем до подтверждения через Result URL
     """
-    now_local = datetime.now(TIMEZONE).replace(tzinfo=None)
+    now_local = utc_now()
     charge_window_end = now_local + RECURRING_LEAD_TIME
 
     subs = db.get_recurring_candidates()
@@ -1308,8 +1243,8 @@ async def process_recurring_charges(context: ContextTypes.DEFAULT_TYPE):
         user_id = sub["user_id"]
         username = sub.get("username", "Пользователь")
         anchor_inv_id = sub.get("anchor_inv_id")
-        expires_at = _to_local_naive(sub.get("expires_at"))
-        next_charge_at = _to_local_naive(sub.get("next_charge_at"))
+        expires_at = _to_utc_naive(sub.get("expires_at"))
+        next_charge_at = _to_utc_naive(sub.get("next_charge_at"))
 
         if not anchor_inv_id or not expires_at:
             continue
@@ -1332,7 +1267,7 @@ async def process_recurring_charges(context: ContextTypes.DEFAULT_TYPE):
             )
             continue
 
-        new_inv_id = int(time.time() * 1000) % 2147483647
+        new_inv_id = db.next_invoice_id()
 
         success, error = await perform_recurring_charge(
             user_id=user_id,
@@ -1434,20 +1369,34 @@ async def check_expired_subscriptions(context: ContextTypes.DEFAULT_TYPE):
     warned_count = 0
 
     try:
+        now = utc_now()
+
+        # Напоминание за 3 дня до автосписания — раньше функция существовала,
+        # но её никто не вызывал, и клиенты списание не ожидали.
+        warn_from = now + timedelta(days=WARN_BEFORE_CHARGE_DAYS)
+        warn_to = warn_from + timedelta(days=1)
+        for sub in db.get_subscriptions_expiring_between(warn_from, warn_to):
+            await send_expiration_warning(
+                context,
+                sub["user_id"],
+                WARN_BEFORE_CHARGE_DAYS,
+                _to_utc_naive(sub["expires_at"]),
+            )
+            warned_count += 1
+
         all_subscriptions = db.get_all_active_subscriptions()
 
         for sub in all_subscriptions:
             user_id = sub["user_id"]
             username = sub.get("username", "Пользователь")
-            expires_at = sub["expires_at"]
-            now_local = _now_for(expires_at)
+            expires_at = _to_utc_naive(sub["expires_at"])
 
-            if expires_at <= now_local:
+            if expires_at <= now:
                 if sub.get("pending_inv_id"):
-                    pending_created_at = _to_local_naive(sub.get("pending_created_at"))
+                    pending_created_at = _to_utc_naive(sub.get("pending_created_at"))
                     pending_is_fresh = (
                         pending_created_at is not None
-                        and (now_local - pending_created_at) <= RECURRING_RETRY_DELAY
+                        and (now - pending_created_at) <= RECURRING_RETRY_DELAY
                     )
 
                     if pending_is_fresh:
@@ -1468,8 +1417,27 @@ async def check_expired_subscriptions(context: ContextTypes.DEFAULT_TYPE):
                         pending_created_at,
                     )
 
-                await kick_user_from_channel(context, user_id, username)
-                kicked_count += 1
+                # Грейс-период: пока не исчерпаны попытки автосписания, доступ не отбираем.
+                # Без этого кик в 12:00 опережал вторую и третью попытку списания в 03:00,
+                # и RECURRING_MAX_FAILURES никогда не достигался.
+                failures = sub.get("recurring_failure_count") or 0
+                within_grace = (now - expires_at) <= RECURRING_GRACE
+                if (
+                    not sub.get("cancel_requested")
+                    and sub.get("anchor_inv_id")
+                    and failures < RECURRING_MAX_FAILURES
+                    and within_grace
+                ):
+                    logger.info(
+                        "Expired, but recurring retries left, skip kick: user=%s failures=%s/%s",
+                        user_id,
+                        failures,
+                        RECURRING_MAX_FAILURES,
+                    )
+                    continue
+
+                if await kick_user_from_channel(context, user_id, username):
+                    kicked_count += 1
 
         logger.info(
             "✅ Проверка завершена: предупреждений отправлено: %s, кикнуто: %s",
@@ -1508,13 +1476,12 @@ async def send_expiration_warning(
     days_left: int,
     expires_at: datetime,
 ):
-    if days_left == 3:
-        message = (
-            f"Напоминание: через 3 дня произойдёт автоматическое списание {SUBSCRIPTION_PRICE} ₸ "
-            f"за доступ к Korkut Ipoteka."
-        )
-    else:
-        return
+    message = (
+        f"Напоминание: через {days_left} дня произойдёт автоматическое списание "
+        f"{SUBSCRIPTION_PRICE} ₸ за доступ к Korkut Ipoteka "
+        f"(подписка действует до {format_expires_at(expires_at)}).\n\n"
+        "Если продлевать не нужно — отключите автоплатёж командой /unsubscribe."
+    )
 
     try:
         await context.bot.send_message(
@@ -1526,35 +1493,51 @@ async def send_expiration_warning(
         logger.warning("Не удалось отправить предупреждение пользователю %s: %s", user_id, e)
 
 
-async def kick_user_from_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, username: str):
+async def kick_user_from_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, username: str) -> bool:
+    """
+    Убрать пользователя из канала и закрыть подписку.
+
+    Три шага разнесены намеренно:
+    подписка деактивируется, даже если сам кик невозможен (например, человек —
+    администратор канала: Telegram не даёт его забанить). Иначе строка остаётся
+    active=TRUE навсегда, и бот каждый день заново пытается и кикнуть, и списать
+    деньги по давно истёкшей подписке.
+
+    Возвращает True, если пользователь действительно удалён из канала.
+    """
+    kicked = False
     try:
-        await context.bot.ban_chat_member(
-            chat_id=CHANNEL_ID,
-            user_id=user_id
-        )
-
-        await context.bot.unban_chat_member(
-            chat_id=CHANNEL_ID,
-            user_id=user_id
-        )
-
-        db.deactivate_subscription(user_id)
-
+        await context.bot.ban_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        await context.bot.unban_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        kicked = True
         logger.info("Пользователь %s (%s) кикнут из канала (подписка истекла)", user_id, username)
+    except Exception as e:
+        logger.error(
+            "Не удалось кикнуть пользователя %s (%s): %s. Подписка всё равно закрывается.",
+            user_id,
+            username,
+            e,
+        )
 
-        keyboard = [[InlineKeyboardButton("🔄 Продлить подписку", callback_data="funnel_offer_agreement")]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+    try:
+        db.deactivate_subscription(user_id)
+    except Exception as e:
+        logger.error("Не удалось деактивировать подписку %s: %s", user_id, e)
+        return kicked
 
+    keyboard = [[InlineKeyboardButton("🔄 Продлить подписку", callback_data="funnel_offer_agreement")]]
+    try:
         await context.bot.send_message(
             chat_id=user_id,
             text="❌ Ваша подписка истекла.\n\n"
                  "Доступ к закрытому каналу приостановлен.\n\n"
                  "Чтобы вернуться, продлите подписку 👇",
-            reply_markup=reply_markup
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
-
     except Exception as e:
-        logger.error("Ошибка при кике пользователя %s: %s", user_id, e)
+        logger.warning("Не удалось уведомить пользователя %s об истечении: %s", user_id, e)
+
+    return kicked
 
 
 async def manual_check_subscriptions(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1591,8 +1574,6 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 
 
 def main():
-    global robokassa_client
-
     load_dotenv()
 
     if not TELEGRAM_TOKEN:
@@ -1610,12 +1591,6 @@ def main():
     if not ROBOKASSA_PASSWORD_2:
         logger.warning("ROBOKASSA_PASSWORD_2 не установлен - проверка подписи недоступна")
 
-    robokassa_client = init_robokassa()
-    if robokassa_client:
-        logger.info("Robokassa клиент инициализирован")
-    else:
-        logger.warning("Используем ручной метод создания ссылок")
-
     global db
     if not DATABASE_URL:
         logger.error("DATABASE_URL не установлен!")
@@ -1626,7 +1601,6 @@ def main():
 
     mode = "ТЕСТОВЫЙ" if ROBOKASSA_TEST_MODE else "БОЕВОЙ"
     logger.info("Режим Robokassa: %s", mode)
-    logger.info("Merchant Login: %s", ROBOKASSA_MERCHANT_LOGIN)
     logger.info("Цена подписки: %s KZT", SUBSCRIPTION_PRICE)
 
     application = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
@@ -1659,8 +1633,16 @@ def main():
         time=dt_time(hour=3, minute=0, second=0, tzinfo=TIMEZONE),
         name="daily_recurring_charge"
     )
+    # Воркер очереди отложенных задач (ретаргетинг, удаление ссылок).
+    job_queue.run_repeating(
+        process_scheduled_jobs,
+        interval=timedelta(minutes=1),
+        first=timedelta(seconds=10),
+        name="scheduled_jobs_worker",
+    )
     logger.info("📅 Запланирована ежедневная проверка подписок в 12:00")
     logger.info("📅 Запланирована ежедневная обработка автосписаний в 03:00")
+    logger.info("📅 Воркер отложенных задач запускается раз в минуту")
 
     application.add_handler(CallbackQueryHandler(funnel_want, pattern="^funnel_want$"))
     application.add_handler(CallbackQueryHandler(funnel_details, pattern="^funnel_details$"))
@@ -1673,7 +1655,14 @@ def main():
     application.add_handler(CallbackQueryHandler(show_account, pattern="^account$"))
     application.add_handler(CallbackQueryHandler(cancel_subscription_action, pattern="^cancel_subscription$"))
 
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_user_message))
+    # Только личные чаты: иначе, попав в группу, бот отвечает на каждое сообщение
+    # и складывает их в таблицу вопросов.
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+            handle_user_message,
+        )
+    )
     application.add_error_handler(global_error_handler)
 
     logger.info("🤖 Бот запущен и готов к работе!")

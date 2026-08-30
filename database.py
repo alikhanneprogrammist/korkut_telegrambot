@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Optional, Dict, List, Any
 
 import sqlalchemy as sa
@@ -10,23 +11,31 @@ from sqlalchemy.orm import sessionmaker
 
 logger = logging.getLogger(__name__)
 
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
 
 class Database:
     """
     Postgres-реализация хранилища.
-    Ожидает, что таблицы уже созданы (users, subscriptions, payments, questions).
-    Интерфейс сохранён, чтобы минимально менять остальной код бота.
+    Схема создаётся из schema.sql при старте (идемпотентно), поэтому пустая база
+    поднимается сама. Интерфейс сохранён, чтобы минимально менять остальной код бота.
     """
 
     def __init__(self, db_url: str):
-        self.engine = create_engine(db_url, future=True)
+        self.engine = create_engine(db_url, future=True, pool_pre_ping=True)
         self.Session = sessionmaker(self.engine, expire_on_commit=False, future=True)
 
     def init_database(self):
-        """Проверка подключения и добавление недостающих колонок/индексов."""
+        """Создание схемы (если её нет) и добавление недостающих колонок/индексов."""
         try:
             with self.engine.begin() as conn:
                 conn.execute(sa.text("SELECT 1"))
+
+                if SCHEMA_PATH.exists():
+                    conn.exec_driver_sql(SCHEMA_PATH.read_text(encoding="utf-8"))
+                    logger.info("Схема БД применена из %s", SCHEMA_PATH.name)
+                else:
+                    logger.warning("Файл схемы %s не найден, полагаемся на существующие таблицы", SCHEMA_PATH)
 
                 conn.execute(
                     sa.text(
@@ -93,16 +102,8 @@ class Database:
                     )
                 )
 
-                # Полезный индекс для защиты от дублей по inv_id
-                conn.execute(
-                    sa.text(
-                        """
-                        CREATE UNIQUE INDEX IF NOT EXISTS ux_payments_inv_id
-                        ON payments (inv_id)
-                        WHERE inv_id IS NOT NULL
-                        """
-                    )
-                )
+                # Уникальность inv_id обеспечивается payments_inv_id_uq из schema.sql:
+                # обычный (не частичный) индекс, чтобы работал ON CONFLICT (inv_id).
 
             logger.info("Подключено к Postgres")
         except Exception as e:
@@ -263,27 +264,6 @@ class Database:
                     "recurring_failure_count": row.get("recurring_failure_count") or 0,
                 }
         return None
-
-    def get_expired_subscriptions(self) -> List[Dict[str, Any]]:
-        """Истекшие активные подписки."""
-        with self.Session() as s:
-            rows = (
-                s.execute(
-                    sa.text(
-                        """
-                        SELECT s.user_id, s.expires_at, u.username,
-                               s.cancel_requested, s.anchor_inv_id, s.next_charge_at,
-                               s.pending_inv_id, s.pending_amount, s.pending_created_at
-                        FROM subscriptions s
-                        LEFT JOIN users u ON u.user_id = s.user_id
-                        WHERE s.active = TRUE AND s.expires_at < now()
-                        """
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            return [dict(r) for r in rows]
 
     def get_all_active_subscriptions(self) -> List[Dict[str, Any]]:
         """Все активные подписки."""
@@ -468,6 +448,15 @@ class Database:
         match = re.search(r"(\d+)", invoice_payload)
         return int(match.group(1)) if match else None
 
+    def next_invoice_id(self) -> int:
+        """
+        Следующий номер счёта Robokassa из общей последовательности.
+        Процессы бота и вебхука берут номера отсюда, поэтому коллизии невозможны
+        (в отличие от прежнего int(time.time()*1000) % 2**31, который повторялся раз в ~25 дней).
+        """
+        with self.Session() as s, s.begin():
+            return int(s.execute(sa.text("SELECT nextval('invoice_id_seq')")).scalar_one())
+
     def payment_exists(self, inv_id: int) -> bool:
         """Проверить, есть ли уже платёж с этим inv_id."""
         with self.Session() as s:
@@ -476,6 +465,46 @@ class Database:
                 {"inv": inv_id},
             ).first()
             return bool(row)
+
+    def claim_payment(
+        self,
+        user_id: int,
+        amount: float,
+        currency: str = "KZT",
+        inv_id: Optional[int] = None,
+        raw_payload: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Атомарно «застолбить» платёж: вставка строки платежа и есть механизм идемпотентности.
+
+        Возвращает True, если платёж записан этим вызовом (его нужно обработать),
+        и False, если такой inv_id уже был (повторный Result URL — обработку пропускаем).
+        Именно вставка, а не отдельный SELECT, защищает от гонки при ретраях Robokassa:
+        раньше два параллельных колбэка проходили проверку и продлевали подписку дважды.
+        """
+        raw_json = json.dumps(raw_payload or {}, ensure_ascii=False)
+
+        with self.Session() as s, s.begin():
+            row = s.execute(
+                sa.text(
+                    """
+                    INSERT INTO payments (user_id, inv_id, amount, currency, status, raw_payload, created_at)
+                    VALUES (:uid, :inv, :amt, :cur, 'paid', CAST(:rawp AS jsonb), now())
+                    ON CONFLICT (inv_id) DO NOTHING
+                    RETURNING id
+                    """
+                ),
+                {"uid": user_id, "inv": inv_id, "amt": amount, "cur": currency, "rawp": raw_json},
+            ).first()
+
+        claimed = row is not None
+        logger.info(
+            "claim_payment: user=%s inv_id=%s claimed=%s",
+            user_id,
+            inv_id,
+            claimed,
+        )
+        return claimed
 
     def add_payment(
         self,
@@ -560,6 +589,98 @@ class Database:
                 .first()
             )
         return int((row or {}).get("recurring_failure_count") or 0)
+
+    # -------------------
+    # Отложенные задачи (переживают рестарт контейнера)
+    # -------------------
+    def schedule_job(self, kind: str, user_id: int, run_at: datetime, payload: Optional[Dict[str, Any]] = None):
+        """
+        Поставить отложенную задачу. Повторная постановка того же kind для того же
+        пользователя перезаписывает время — так работает перезапуск воронки ретаргетинга.
+        """
+        with self.Session() as s, s.begin():
+            s.execute(
+                sa.text(
+                    """
+                    INSERT INTO scheduled_jobs (kind, user_id, run_at, payload)
+                    VALUES (:kind, :uid, :run_at, CAST(:payload AS jsonb))
+                    ON CONFLICT (kind, user_id) WHERE done_at IS NULL
+                    DO UPDATE SET run_at = EXCLUDED.run_at, payload = EXCLUDED.payload
+                    """
+                ),
+                {
+                    "kind": kind,
+                    "uid": user_id,
+                    "run_at": run_at,
+                    "payload": json.dumps(payload or {}, ensure_ascii=False),
+                },
+            )
+
+    def cancel_jobs(self, user_id: int, kind_prefix: str = ""):
+        """Снять незавершённые задачи пользователя (например, весь ретаргетинг после оплаты)."""
+        with self.Session() as s, s.begin():
+            s.execute(
+                sa.text(
+                    """
+                    UPDATE scheduled_jobs
+                    SET done_at = now()
+                    WHERE user_id = :uid AND done_at IS NULL AND kind LIKE :pref
+                    """
+                ),
+                {"uid": user_id, "pref": f"{kind_prefix}%"},
+            )
+
+    def claim_due_jobs(self, now: datetime, limit: int = 100) -> List[Dict[str, Any]]:
+        """
+        Забрать созревшие задачи, пометив их выполненными в той же транзакции.
+        SKIP LOCKED — чтобы два процесса не выполнили одну задачу дважды.
+        """
+        with self.Session() as s, s.begin():
+            rows = (
+                s.execute(
+                    sa.text(
+                        """
+                        UPDATE scheduled_jobs
+                        SET done_at = now()
+                        WHERE id IN (
+                            SELECT id FROM scheduled_jobs
+                            WHERE done_at IS NULL AND run_at <= :now
+                            ORDER BY run_at
+                            LIMIT :lim
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        RETURNING id, kind, user_id, run_at, payload
+                        """
+                    ),
+                    {"now": now, "lim": limit},
+                )
+                .mappings()
+                .all()
+            )
+            return [dict(r) for r in rows]
+
+    def get_subscriptions_expiring_between(self, start: datetime, end: datetime) -> List[Dict[str, Any]]:
+        """Активные подписки с автопродлением, у которых списание попадает в окно [start, end)."""
+        with self.Session() as s:
+            rows = (
+                s.execute(
+                    sa.text(
+                        """
+                        SELECT s.user_id, u.username, s.expires_at, s.cancel_requested
+                        FROM subscriptions s
+                        LEFT JOIN users u ON u.user_id = s.user_id
+                        WHERE s.active = TRUE
+                          AND COALESCE(s.cancel_requested, FALSE) = FALSE
+                          AND s.expires_at >= :start
+                          AND s.expires_at < :end
+                        """
+                    ),
+                    {"start": start, "end": end},
+                )
+                .mappings()
+                .all()
+            )
+            return [dict(r) for r in rows]
 
     # -------------------
     # Статистика

@@ -9,3 +9,9 @@ __pycache__/
 *.docx
 *.pdf
 
+
+# Секреты и ключи
+korkut.json
+*-service-account*.json
+credentials.json
+*.swp

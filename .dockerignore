@@ -8,3 +8,6 @@ __pycache__
 *.sqlite
 *.db
 
+korkut.json
+*.swp
+README.md
