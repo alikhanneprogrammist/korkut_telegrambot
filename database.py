@@ -31,6 +31,14 @@ class Database:
             with self.engine.begin() as conn:
                 conn.execute(sa.text("SELECT 1"))
 
+                # Бот и вебхук — два отдельных процесса в одном контейнере, оба
+                # вызывают init_database() при старте. Без сериализации их
+                # параллельные ALTER TABLE на одних и тех же таблицах иногда
+                # ловят deadlock. pg_advisory_xact_lock держит лок до конца
+                # транзакции (до выхода из этого with), так что второй процесс
+                # просто дождётся первого, а не будет гоняться за теми же локами.
+                conn.execute(sa.text("SELECT pg_advisory_xact_lock(727001)"))
+
                 if SCHEMA_PATH.exists():
                     conn.exec_driver_sql(SCHEMA_PATH.read_text(encoding="utf-8"))
                     logger.info("Схема БД применена из %s", SCHEMA_PATH.name)
