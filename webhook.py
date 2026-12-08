@@ -31,7 +31,8 @@ from config import (
 )
 from bot import (
     verify_payment_signature,
-    TEXTS,
+    T,
+    TEXT_OVERRIDES,
     build_after_payment_keyboard,
     LINK_TTL_SECONDS,
     utc_now,
@@ -53,6 +54,7 @@ if not DATABASE_URL:
 
 db = Database(DATABASE_URL)
 db.init_database()
+TEXT_OVERRIDES.update(db.get_all_texts())
 
 bot = Bot(token=TELEGRAM_TOKEN)
 
@@ -249,7 +251,7 @@ async def robokassa_result(request: Request):
     try:
         msg = await bot.send_message(
             chat_id=user_id_int,
-            text=TEXTS["after_payment"],
+            text=T("after_payment"),
             reply_markup=build_after_payment_keyboard(),
         )
         # Удаление ставим в общую очередь задач: процесс бота выполнит его даже,
