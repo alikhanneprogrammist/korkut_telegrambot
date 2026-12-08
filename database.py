@@ -131,6 +131,36 @@ class Database:
             )
         logger.info("Состояние пользователя %s обновлено: %s", user_id, state)
 
+    def get_user_by_username(self, username: str) -> Optional[Dict[str, Any]]:
+        """
+        Найти пользователя по @username (без учёта регистра и ведущей собачки).
+
+        Колонка users.username заполняется только при общении в личке с ботом,
+        поэтому промах здесь означает «человек боту не писал», а не «нет такого».
+        """
+        uname = (username or "").strip().lstrip("@")
+        if not uname:
+            return None
+
+        with self.Session() as s:
+            row = (
+                s.execute(
+                    sa.text(
+                        """
+                        SELECT user_id, username, state, created_at
+                        FROM users
+                        WHERE lower(username) = lower(:uname)
+                        ORDER BY updated_at DESC
+                        LIMIT 1
+                        """
+                    ),
+                    {"uname": uname},
+                )
+                .mappings()
+                .first()
+            )
+            return dict(row) if row else None
+
     def save_user_question(self, user_id: int, question: str):
         """Сохранить вопрос пользователя."""
         with self.Session() as s, s.begin():
@@ -151,13 +181,18 @@ class Database:
     def add_subscription(
         self,
         user_id: int,
-        username: str,
+        username: Optional[str],
         expires_at: datetime,
         payment_amount: float,
         anchor_inv_id: Optional[int] = None,
         next_charge_at: Optional[datetime] = None,
     ):
-        """Создать/обновить подписку и пользователя."""
+        """
+        Создать/обновить подписку и пользователя.
+
+        username=None означает «не трогать уже сохранённый username» — это нужно
+        ручной выдаче доступа по числовому id, чтобы не затереть реальный @username.
+        """
         with self.Session() as s, s.begin():
             s.execute(
                 sa.text(
@@ -165,7 +200,7 @@ class Database:
                     INSERT INTO users (user_id, username)
                     VALUES (:uid, :uname)
                     ON CONFLICT (user_id) DO UPDATE
-                    SET username = EXCLUDED.username,
+                    SET username = COALESCE(EXCLUDED.username, users.username),
                         updated_at = now()
                     """
                 ),
@@ -660,7 +695,13 @@ class Database:
             return [dict(r) for r in rows]
 
     def get_subscriptions_expiring_between(self, start: datetime, end: datetime) -> List[Dict[str, Any]]:
-        """Активные подписки с автопродлением, у которых списание попадает в окно [start, end)."""
+        """
+        Активные подписки с автопродлением, у которых списание попадает в окно [start, end).
+
+        anchor_inv_id IS NOT NULL обязателен: без якорного счёта автосписания не будет
+        (см. get_recurring_candidates), и предупреждение «скоро спишем деньги» стало бы
+        враньём для доступа, выданного вручную.
+        """
         with self.Session() as s:
             rows = (
                 s.execute(
@@ -671,6 +712,7 @@ class Database:
                         LEFT JOIN users u ON u.user_id = s.user_id
                         WHERE s.active = TRUE
                           AND COALESCE(s.cancel_requested, FALSE) = FALSE
+                          AND s.anchor_inv_id IS NOT NULL
                           AND s.expires_at >= :start
                           AND s.expires_at < :end
                         """
@@ -713,6 +755,38 @@ class Database:
                 .all()
             )
         return {r["state"]: r["c"] for r in rows if r["state"] is not None}
+
+    # -------------------
+    # Тексты воронки (переопределения, редактируемые из Telegram)
+    # -------------------
+    def get_all_texts(self) -> Dict[str, str]:
+        """Все переопределённые тексты. Ключей, которые не меняли, здесь нет."""
+        with self.Session() as s:
+            rows = s.execute(sa.text("SELECT key, value FROM bot_texts")).all()
+        return {key: value for key, value in rows}
+
+    def set_text(self, key: str, value: str):
+        """Upsert переопределения текста."""
+        with self.Session() as s, s.begin():
+            s.execute(
+                sa.text(
+                    """
+                    INSERT INTO bot_texts (key, value)
+                    VALUES (:key, :value)
+                    ON CONFLICT (key) DO UPDATE
+                    SET value = EXCLUDED.value,
+                        updated_at = now()
+                    """
+                ),
+                {"key": key, "value": value},
+            )
+        logger.info("Текст '%s' обновлён администратором", key)
+
+    def reset_text(self, key: str):
+        """Удалить переопределение, вернув дефолтный текст из кода."""
+        with self.Session() as s, s.begin():
+            s.execute(sa.text("DELETE FROM bot_texts WHERE key = :key"), {"key": key})
+        logger.info("Текст '%s' сброшен к исходному", key)
 
     def close(self):
         """Закрыть соединение."""

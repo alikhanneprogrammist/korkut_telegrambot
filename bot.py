@@ -11,7 +11,7 @@ import hashlib
 import urllib.parse
 from datetime import datetime, timedelta, timezone, time as dt_time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from dotenv import load_dotenv
 import pytz
@@ -80,7 +80,12 @@ logging.getLogger("httpx").addFilter(DropGetUpdatesFilter())
 
 ADMIN_SET = set(ADMIN_IDS or [])
 
-TEXTS = {
+# Переопределения текстов воронки, загруженные из bot_texts (БД) при старте
+# и обновляемые через /edittexts. Если ключа здесь нет — используется
+# DEFAULT_TEXTS.
+TEXT_OVERRIDES: dict[str, str] = {}
+
+DEFAULT_TEXTS = {
     "start": """Привет! Это Korkut ipoteka — закрытый канал для ипотечных брокеров и риелторов.
 
 Если ты:
@@ -192,6 +197,27 @@ Korkut ipoteka создан, чтобы ты не оставался(лась) �
 Korkut ipoteka — про спокойную и уверенную работу.""",
 }
 
+# Ключи, которые форматируются через .format(price=...) — отредактированный
+# текст обязан оставаться валидным для str.format (см. validate_text_update).
+FORMATTED_TEXT_KEYS = {"story6", "offer_agreement"}
+
+
+def T(key: str) -> str:
+    """Текст с учётом переопределения из /edittexts, иначе — дефолт из кода."""
+    return TEXT_OVERRIDES.get(key, DEFAULT_TEXTS[key])
+
+
+def validate_text_update(key: str, text: str) -> Tuple[bool, Optional[str]]:
+    """Проверка нового текста перед сохранением. Возвращает (ok, ошибка)."""
+    if not text or not text.strip():
+        return False, "текст не может быть пустым."
+    if key in FORMATTED_TEXT_KEYS:
+        try:
+            text.format(price=0)
+        except (KeyError, IndexError, ValueError):
+            return False, "в тексте есть `{...}`, которые бот не понимает — поправьте скобки и отправьте заново."
+    return True, None
+
 
 # Единая конвенция времени:
 # в БД колонки TIMESTAMP без tz, и хранится там ВСЕГДА наивный UTC.
@@ -226,6 +252,11 @@ def format_expires_at(expires_at: datetime) -> str:
     expires_at = _to_utc_naive(expires_at)
     local = pytz.utc.localize(expires_at).astimezone(TIMEZONE)
     return local.strftime('%d.%m.%Y %H:%M')
+
+
+def almaty_to_utc_naive(local_dt: datetime) -> datetime:
+    """Наивное локальное время (Алматы) → наивный UTC, как хранится в БД."""
+    return TIMEZONE.localize(local_dt).astimezone(pytz.utc).replace(tzinfo=None)
 
 
 def describe_subscription(subscription: dict) -> str:
@@ -366,7 +397,7 @@ def _make_recurring_signature(
 
 
 async def send_start_block(message_obj, reply_markup):
-    caption = TEXTS["start"]
+    caption = T("start")
     if WELCOME_IMAGE_PATH.exists():
         with WELCOME_IMAGE_PATH.open("rb") as photo:
             await message_obj.reply_photo(
@@ -423,7 +454,7 @@ async def funnel_story2(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("✨ Хочу без ошибок", callback_data="funnel_story3")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(TEXTS["story2"], reply_markup=reply_markup)
+    await query.message.reply_text(T("story2"), reply_markup=reply_markup)
 
 
 async def funnel_story3(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -434,7 +465,7 @@ async def funnel_story3(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("👀 Интересно", callback_data="funnel_story4")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(TEXTS["story3"], reply_markup=reply_markup)
+    await query.message.reply_text(T("story3"), reply_markup=reply_markup)
 
 
 async def funnel_story4(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -445,7 +476,7 @@ async def funnel_story4(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("📥 Хочу доступ", callback_data="funnel_story5")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(TEXTS["story4"], reply_markup=reply_markup)
+    await query.message.reply_text(T("story4"), reply_markup=reply_markup)
 
 
 async def funnel_story5(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -456,7 +487,7 @@ async def funnel_story5(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("✅ Мне это нужно", callback_data="funnel_story6")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(TEXTS["story5"], reply_markup=reply_markup)
+    await query.message.reply_text(T("story5"), reply_markup=reply_markup)
 
 
 async def funnel_story6(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -472,7 +503,7 @@ async def funnel_story6(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await query.message.reply_text(
-        TEXTS["story6"].format(price=SUBSCRIPTION_PRICE),
+        T("story6").format(price=SUBSCRIPTION_PRICE),
         reply_markup=reply_markup
     )
 
@@ -485,7 +516,7 @@ async def funnel_story7(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("🚀 Присоединиться сейчас", callback_data="funnel_offer_agreement")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(TEXTS["story7"], reply_markup=reply_markup)
+    await query.message.reply_text(T("story7"), reply_markup=reply_markup)
 
 
 async def funnel_want(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -498,7 +529,7 @@ async def funnel_want(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton("👉 Подписка и доступ", callback_data="funnel_offer_agreement")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    caption = TEXTS["want"]
+    caption = T("want")
     if PROGRAM_IMAGE_PATH.exists():
         with PROGRAM_IMAGE_PATH.open("rb") as photo:
             await query.message.reply_photo(
@@ -520,6 +551,18 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     message = update.effective_message
     if not user or not message or not message.text:
         logger.warning("Сообщение без текста или отправителя, update_id=%s", getattr(update, "update_id", None))
+        return
+
+    awaiting_key = context.user_data.get("awaiting_text_key")
+    if awaiting_key and is_admin(user.id):
+        ok, error = validate_text_update(awaiting_key, message.text)
+        if not ok:
+            await message.reply_text(f"❌ Текст не сохранён: {error}")
+            return
+        db.set_text(awaiting_key, message.text)
+        TEXT_OVERRIDES[awaiting_key] = message.text
+        context.user_data.pop("awaiting_text_key", None)
+        await message.reply_text("✅ Текст обновлён.")
         return
 
     subscription = db.get_subscription(user.id)
@@ -547,7 +590,7 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await message.reply_text(
-        TEXTS["questions_reply"],
+        T("questions_reply"),
         reply_markup=reply_markup
     )
 
@@ -597,7 +640,7 @@ async def funnel_offer_agreement(update: Update, context: ContextTypes.DEFAULT_T
     await send_payment_block(
         query,
         context,
-        TEXTS["offer_agreement"].format(price=SUBSCRIPTION_PRICE)
+        T("offer_agreement").format(price=SUBSCRIPTION_PRICE)
     )
 
 
@@ -612,7 +655,7 @@ async def funnel_confirm_offer(update: Update, context: ContextTypes.DEFAULT_TYP
     await send_payment_block(
         query,
         context,
-        TEXTS["offer_agreement"].format(price=SUBSCRIPTION_PRICE)
+        T("offer_agreement").format(price=SUBSCRIPTION_PRICE)
     )
 
 
@@ -630,7 +673,7 @@ async def funnel_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await query.message.reply_text(
-        TEXTS["details"],
+        T("details"),
         reply_markup=reply_markup
     )
 
@@ -649,7 +692,7 @@ async def funnel_back_to_want(update: Update, context: ContextTypes.DEFAULT_TYPE
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await query.message.reply_text(
-        TEXTS["want"],
+        T("want"),
         reply_markup=reply_markup
     )
 
@@ -661,7 +704,7 @@ async def funnel_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_payment_block(
         query,
         context,
-        TEXTS["offer_agreement"].format(price=SUBSCRIPTION_PRICE)
+        T("offer_agreement").format(price=SUBSCRIPTION_PRICE)
     )
 
 
@@ -679,7 +722,7 @@ async def funnel_doubt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await query.message.reply_text(
-        TEXTS["details"],
+        T("details"),
         reply_markup=reply_markup
     )
 
@@ -738,7 +781,7 @@ async def _run_retarget_step(context: ContextTypes.DEFAULT_TYPE, kind: str, user
     try:
         await context.bot.send_message(
             chat_id=user_id,
-            text=TEXTS[kind],
+            text=T(kind),
             reply_markup=_retarget_keyboard(kind),
         )
         logger.info("Отправлено напоминание %s пользователю %s", kind, user_id)
@@ -850,11 +893,217 @@ async def confirm_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await bot_send_with_cleanup(
             context,
             target_user_id,
-            TEXTS["after_payment"],
+            T("after_payment"),
             reply_markup=build_after_payment_keyboard(),
         )
     except Exception as e:
         logger.warning("Не удалось отправить уведомление пользователю %s: %s", target_user_id, e)
+
+
+def resolve_target_user(arg: str) -> Tuple[Optional[int], Optional[str], Optional[str]]:
+    """
+    Разобрать аргумент админской команды: числовой id или @username.
+
+    Возвращает (user_id, username, текст ошибки). username = None означает,
+    что реального имени мы не знаем и сохранённое в БД трогать нельзя.
+    """
+    arg = (arg or "").strip()
+
+    if arg.isdigit():
+        return int(arg), None, None
+
+    user = db.get_user_by_username(arg)
+    if not user:
+        return None, None, (
+            f"❌ Пользователь {arg} не найден.\n\n"
+            "В базу человек попадает, только когда пишет боту в личку. "
+            "Попросите его нажать /start или укажите числовой user_id."
+        )
+
+    return user["user_id"], user.get("username"), None
+
+
+async def grant_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Выдать доступ вручную, без оплаты, на произвольный срок.
+
+    Подписка создаётся без anchor_inv_id, поэтому автосписания не будет,
+    а по истечении срока ежедневная проверка кикнет человека из канала.
+    """
+    user = update.effective_user
+
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ У вас нет доступа к этой команде")
+        return
+
+    args = context.args
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Использование: /grant <user_id|@username> <ДД.ММ.ГГГГ> [ЧЧ:ММ]\n\n"
+            "Время — по Алматы, по умолчанию 23:59.\n"
+            "Пример: /grant @ivan 29.09.2026 12:00"
+        )
+        return
+
+    target_user_id, target_username, error = resolve_target_user(args[0])
+    if error:
+        await update.message.reply_text(error)
+        return
+
+    try:
+        local_expires = datetime.strptime(args[1], "%d.%m.%Y")
+        if len(args) > 2:
+            parsed_time = datetime.strptime(args[2], "%H:%M")
+            local_expires = local_expires.replace(hour=parsed_time.hour, minute=parsed_time.minute)
+        else:
+            local_expires = local_expires.replace(hour=23, minute=59)
+    except ValueError:
+        await update.message.reply_text("❌ Неверный формат даты. Нужно ДД.ММ.ГГГГ и, при желании, ЧЧ:ММ")
+        return
+
+    expires_at = almaty_to_utc_naive(local_expires)
+    if expires_at <= utc_now():
+        await update.message.reply_text("❌ Дата уже прошла — доступ выдавать нечем")
+        return
+
+    db.add_subscription(
+        user_id=target_user_id,
+        username=target_username,
+        expires_at=expires_at,
+        payment_amount=0,
+        anchor_inv_id=None,
+        next_charge_at=None,
+    )
+    cancel_retargeting(context, target_user_id)
+
+    logger.info(
+        "Доступ выдан вручную: user=%s до %s (админ %s)",
+        target_user_id,
+        expires_at,
+        user.id,
+    )
+
+    await update.message.reply_text(
+        f"✅ Доступ выдан вручную\n\n"
+        f"👤 Пользователь: {target_user_id}"
+        f"{f' (@{target_username})' if target_username else ''}\n"
+        f"📅 Действует до: {format_expires_at(expires_at)}\n"
+        f"💳 Автосписания не будет — по истечении срока человек будет удалён из канала."
+    )
+
+    try:
+        await bot_send_with_cleanup(
+            context,
+            target_user_id,
+            f"Доступ к каналу Korkut ipoteka открыт до {format_expires_at(expires_at)} ✅\n\n"
+            "Автоматическое списание не подключено: когда срок закончится, "
+            "доступ закроется. Продлить — командой /subscribe.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔗 Перейти в канал", url=CHANNEL_LINK)]]
+            ),
+        )
+    except Exception as e:
+        logger.warning("Не удалось уведомить пользователя %s о выдаче доступа: %s", target_user_id, e)
+
+
+async def whois(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать админу id, состояние воронки, подписку и членство в канале."""
+    user = update.effective_user
+
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ У вас нет доступа к этой команде")
+        return
+
+    if not context.args:
+        await update.message.reply_text("Использование: /whois <user_id|@username>")
+        return
+
+    target_user_id, target_username, error = resolve_target_user(context.args[0])
+    if error:
+        await update.message.reply_text(error)
+        return
+
+    subscription = db.get_subscription(target_user_id)
+
+    lines = [f"👤 user_id: {target_user_id}"]
+    if target_username:
+        lines.append(f"🔖 username: @{target_username}")
+
+    if subscription:
+        expires_at = _to_utc_naive(subscription.get("expires_at"))
+        lines.append(f"📅 Подписка до: {format_expires_at(expires_at)}")
+        lines.append(f"📊 Статус: {describe_subscription(subscription)}")
+        lines.append(
+            "💳 Автоплатёж: "
+            + ("подключён" if subscription.get("anchor_inv_id") else "нет (выдано вручную)")
+        )
+    else:
+        lines.append("📅 Активной подписки нет")
+
+    try:
+        member = await context.bot.get_chat_member(chat_id=CHANNEL_ID, user_id=target_user_id)
+        lines.append(f"📡 В канале: {member.status}")
+    except Exception as e:
+        lines.append(f"📡 В канале: не удалось проверить ({e})")
+
+    await update.message.reply_text("\n".join(lines))
+
+
+async def edit_texts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Список редактируемых текстов воронки (только для админов)."""
+    user = update.effective_user
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ У вас нет доступа к этой команде")
+        return
+
+    keyboard = [
+        [InlineKeyboardButton(
+            f"✏️ {key} (изменён)" if key in TEXT_OVERRIDES else key,
+            callback_data=f"edittext_{key}",
+        )]
+        for key in DEFAULT_TEXTS
+    ]
+    await update.message.reply_text(
+        "Выберите текст для редактирования:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
+async def edit_text_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать текущее значение выбранного текста и попросить новое."""
+    query = update.callback_query
+    user = update.effective_user
+    await query.answer()
+    if not is_admin(user.id):
+        return
+
+    key = query.data.removeprefix("edittext_")
+    context.user_data["awaiting_text_key"] = key
+
+    buttons = []
+    if key in TEXT_OVERRIDES:
+        buttons.append([InlineKeyboardButton("↩️ Сбросить к исходному", callback_data=f"reset_{key}")])
+
+    await query.message.reply_text(
+        f"Текущий текст «{key}»:\n\n{T(key)}\n\n"
+        "Отправьте следующим сообщением новый текст для этого блока.",
+        reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+    )
+
+
+async def reset_text_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сбросить переопределение текста к исходному значению из кода."""
+    query = update.callback_query
+    user = update.effective_user
+    await query.answer()
+    if not is_admin(user.id):
+        return
+
+    key = query.data.removeprefix("reset_")
+    db.reset_text(key)
+    TEXT_OVERRIDES.pop(key, None)
+    context.user_data.pop("awaiting_text_key", None)
+    await query.message.reply_text(f"✅ Текст «{key}» сброшен к исходному.")
 
 
 def build_account_keyboard(subscription: Optional[dict]) -> InlineKeyboardMarkup:
@@ -1056,7 +1305,7 @@ async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup = InlineKeyboardMarkup(keyboard)
 
         await update.message.reply_text(
-            TEXTS["offer_agreement"].format(price=SUBSCRIPTION_PRICE),
+            T("offer_agreement").format(price=SUBSCRIPTION_PRICE),
             reply_markup=reply_markup
         )
 
@@ -1159,7 +1408,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "\n👑 Команды администратора:\n"
             "/stats - Статистика бота\n"
             "/confirm_payment <user_id> <inv_id> - Подтвердить оплату\n"
+            "/grant <user_id|@username> <ДД.ММ.ГГГГ> [ЧЧ:ММ] - Выдать доступ вручную\n"
+            "/whois <user_id|@username> - Найти пользователя и его подписку\n"
             "/check_subs - Ручная проверка подписок\n"
+            "/edittexts - Редактировать тексты воронки\n"
         )
 
     await update.message.reply_text(help_text)
@@ -1599,6 +1851,10 @@ def main():
     db = Database(DATABASE_URL)
     db.init_database()
 
+    global TEXT_OVERRIDES
+    TEXT_OVERRIDES = db.get_all_texts()
+    logger.info("Загружено переопределений текста: %s", len(TEXT_OVERRIDES))
+
     mode = "ТЕСТОВЫЙ" if ROBOKASSA_TEST_MODE else "БОЕВОЙ"
     logger.info("Режим Robokassa: %s", mode)
     logger.info("Цена подписки: %s KZT", SUBSCRIPTION_PRICE)
@@ -1612,8 +1868,13 @@ def main():
     application.add_handler(CommandHandler(["unsubscribe", "cancel"], cancel_subscription_action))
     application.add_handler(CommandHandler("stats", admin_stats))
     application.add_handler(CommandHandler("confirm_payment", confirm_payment))
+    application.add_handler(CommandHandler("grant", grant_access))
+    application.add_handler(CommandHandler("whois", whois))
     application.add_handler(CommandHandler("check_subs", manual_check_subscriptions))
     application.add_handler(CommandHandler("help", help_cmd))
+    application.add_handler(CommandHandler("edittexts", edit_texts_cmd))
+    application.add_handler(CallbackQueryHandler(edit_text_pick, pattern="^edittext_"))
+    application.add_handler(CallbackQueryHandler(reset_text_cmd, pattern="^reset_"))
     application.add_handler(ChatJoinRequestHandler(handle_join_request))
     application.add_handler(CallbackQueryHandler(funnel_story2, pattern="^funnel_story2$"))
     application.add_handler(CallbackQueryHandler(funnel_story3, pattern="^funnel_story3$"))

@@ -69,3 +69,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS scheduled_jobs_kind_user_uq
     ON scheduled_jobs (kind, user_id) WHERE done_at IS NULL;
 CREATE INDEX IF NOT EXISTS scheduled_jobs_pending_idx
     ON scheduled_jobs (run_at) WHERE done_at IS NULL;
+
+-- Переопределения текстов воронки (редактируются админом из Telegram,
+-- /edittexts). Хранятся только изменённые ключи — если строки нет,
+-- используется дефолт из DEFAULT_TEXTS в bot.py.
+CREATE TABLE IF NOT EXISTS bot_texts (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TIMESTAMP DEFAULT now()
+);
