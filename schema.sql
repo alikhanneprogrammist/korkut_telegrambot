@@ -78,3 +78,12 @@ CREATE TABLE IF NOT EXISTS bot_texts (
     value      TEXT NOT NULL,
     updated_at TIMESTAMP DEFAULT now()
 );
+
+-- Фото к блокам воронки (/edittexts → «Заменить фото»). Храним file_id из
+-- Telegram, а не сам файл. Пустой file_id = фото у блока убрано (в том числе
+-- дефолтная картинка из репозитория). Нет строки — используется дефолт.
+CREATE TABLE IF NOT EXISTS bot_media (
+    key        TEXT PRIMARY KEY,
+    file_id    TEXT NOT NULL,
+    updated_at TIMESTAMP DEFAULT now()
+);

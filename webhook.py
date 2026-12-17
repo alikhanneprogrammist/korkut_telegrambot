@@ -33,6 +33,8 @@ from bot import (
     verify_payment_signature,
     T,
     TEXT_OVERRIDES,
+    MEDIA_OVERRIDES,
+    send_block,
     build_after_payment_keyboard,
     LINK_TTL_SECONDS,
     utc_now,
@@ -54,7 +56,22 @@ if not DATABASE_URL:
 
 db = Database(DATABASE_URL)
 db.init_database()
-TEXT_OVERRIDES.update(db.get_all_texts())
+
+
+def reload_overrides():
+    """
+    Перечитать тексты и фото из БД. Вебхук — отдельный процесс, и правки из
+    /edittexts в процессе бота сюда сами не доходят.
+    """
+    texts = db.get_all_texts()
+    media = db.get_all_media()
+    TEXT_OVERRIDES.clear()
+    TEXT_OVERRIDES.update(texts)
+    MEDIA_OVERRIDES.clear()
+    MEDIA_OVERRIDES.update(media)
+
+
+reload_overrides()
 
 bot = Bot(token=TELEGRAM_TOKEN)
 
@@ -249,21 +266,28 @@ async def robokassa_result(request: Request):
 
     # Отправляем пользователю ссылку на канал и управление автоплатежом
     try:
-        msg = await bot.send_message(
-            chat_id=user_id_int,
-            text=T("after_payment"),
-            reply_markup=build_after_payment_keyboard(),
+        try:
+            reload_overrides()
+        except Exception as e:
+            logger.warning("Не удалось перечитать тексты/фото, используем прежние: %s", e)
+        messages = await send_block(
+            bot,
+            user_id_int,
+            "after_payment",
+            T("after_payment"),
+            build_after_payment_keyboard(),
         )
         # Удаление ставим в общую очередь задач: процесс бота выполнит его даже,
         # если контейнер перезапустится (asyncio-таймер этого не переживал).
         # kind несёт message_id, чтобы несколько удалений для одного пользователя
         # не вытесняли друг друга по уникальному индексу (kind, user_id).
-        db.schedule_job(
-            kind=f"del_msg:{msg.message_id}",
-            user_id=user_id_int,
-            run_at=utc_now() + timedelta(seconds=LINK_TTL_SECONDS),
-            payload={"chat_id": user_id_int, "message_id": msg.message_id},
-        )
+        for msg in messages:
+            db.schedule_job(
+                kind=f"del_msg:{msg.message_id}",
+                user_id=user_id_int,
+                run_at=utc_now() + timedelta(seconds=LINK_TTL_SECONDS),
+                payload={"chat_id": user_id_int, "message_id": msg.message_id},
+            )
     except Exception as e:
         logger.warning("Не удалось отправить сообщение пользователю %s: %s", user_id, e)
 

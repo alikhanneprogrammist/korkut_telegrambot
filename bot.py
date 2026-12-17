@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 import pytz
 import httpx
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from telegram.error import Conflict, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
@@ -205,6 +205,63 @@ FORMATTED_TEXT_KEYS = {"story6", "offer_agreement"}
 def T(key: str) -> str:
     """Текст с учётом переопределения из /edittexts, иначе — дефолт из кода."""
     return TEXT_OVERRIDES.get(key, DEFAULT_TEXTS[key])
+
+
+# Фото блоков воронки: key -> file_id из Telegram, "" = фото у блока убрано.
+# Загружается из bot_media при старте и меняется через /edittexts. Мутируется
+# на месте (а не переприсваивается), потому что webhook.py импортирует объект.
+MEDIA_OVERRIDES: dict[str, str] = {}
+
+# Картинки по умолчанию, пока админ их не заменил или не убрал.
+DEFAULT_MEDIA = {
+    "start": WELCOME_IMAGE_PATH,
+    "want": PROGRAM_IMAGE_PATH,
+}
+
+# Лимит подписи к фото в Telegram. Текст длиннее уходит отдельным сообщением.
+CAPTION_LIMIT = 1024
+
+
+def block_photo(key: str):
+    """file_id или путь к файлу фото блока, либо None, если фото нет."""
+    if key in MEDIA_OVERRIDES:
+        return MEDIA_OVERRIDES[key] or None
+    path = DEFAULT_MEDIA.get(key)
+    if path is not None and path.exists():
+        return path
+    return None
+
+
+async def send_block(bot, chat_id: int, key: str, text: str, reply_markup=None) -> list[Message]:
+    """
+    Отправить блок воронки: фото (если есть) + текст + кнопки.
+    Возвращает все отправленные сообщения (их может быть два, если текст не
+    влез в подпись) — чтобы вызывающий мог поставить их на удаление.
+    """
+    photo = block_photo(key)
+    if photo is None:
+        return [await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)]
+
+    caption_fits = len(text) <= CAPTION_LIMIT
+    if isinstance(photo, Path):
+        with photo.open("rb") as f:
+            photo_msg = await bot.send_photo(
+                chat_id=chat_id,
+                photo=f,
+                caption=text if caption_fits else None,
+                reply_markup=reply_markup if caption_fits else None,
+            )
+    else:
+        photo_msg = await bot.send_photo(
+            chat_id=chat_id,
+            photo=photo,
+            caption=text if caption_fits else None,
+            reply_markup=reply_markup if caption_fits else None,
+        )
+    if caption_fits:
+        return [photo_msg]
+    text_msg = await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+    return [photo_msg, text_msg]
 
 
 def validate_text_update(key: str, text: str) -> Tuple[bool, Optional[str]]:
@@ -397,19 +454,7 @@ def _make_recurring_signature(
 
 
 async def send_start_block(message_obj, reply_markup):
-    caption = T("start")
-    if WELCOME_IMAGE_PATH.exists():
-        with WELCOME_IMAGE_PATH.open("rb") as photo:
-            await message_obj.reply_photo(
-                photo=photo,
-                caption=caption,
-                reply_markup=reply_markup
-            )
-    else:
-        await message_obj.reply_text(
-            caption,
-            reply_markup=reply_markup
-        )
+    await send_block(message_obj.get_bot(), message_obj.chat_id, "start", T("start"), reply_markup)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -454,7 +499,7 @@ async def funnel_story2(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("✨ Хочу без ошибок", callback_data="funnel_story3")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(T("story2"), reply_markup=reply_markup)
+    await send_block(context.bot, query.message.chat_id, "story2", T("story2"), reply_markup)
 
 
 async def funnel_story3(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -465,7 +510,7 @@ async def funnel_story3(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("👀 Интересно", callback_data="funnel_story4")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(T("story3"), reply_markup=reply_markup)
+    await send_block(context.bot, query.message.chat_id, "story3", T("story3"), reply_markup)
 
 
 async def funnel_story4(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -476,7 +521,7 @@ async def funnel_story4(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("📥 Хочу доступ", callback_data="funnel_story5")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(T("story4"), reply_markup=reply_markup)
+    await send_block(context.bot, query.message.chat_id, "story4", T("story4"), reply_markup)
 
 
 async def funnel_story5(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -487,7 +532,7 @@ async def funnel_story5(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("✅ Мне это нужно", callback_data="funnel_story6")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(T("story5"), reply_markup=reply_markup)
+    await send_block(context.bot, query.message.chat_id, "story5", T("story5"), reply_markup)
 
 
 async def funnel_story6(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -502,9 +547,12 @@ async def funnel_story6(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await query.message.reply_text(
+    await send_block(
+        context.bot,
+        query.message.chat_id,
+        "story6",
         T("story6").format(price=SUBSCRIPTION_PRICE),
-        reply_markup=reply_markup
+        reply_markup,
     )
 
 
@@ -516,7 +564,7 @@ async def funnel_story7(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [[InlineKeyboardButton("🚀 Присоединиться сейчас", callback_data="funnel_offer_agreement")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.message.reply_text(T("story7"), reply_markup=reply_markup)
+    await send_block(context.bot, query.message.chat_id, "story7", T("story7"), reply_markup)
 
 
 async def funnel_want(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -529,19 +577,7 @@ async def funnel_want(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton("👉 Подписка и доступ", callback_data="funnel_offer_agreement")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    caption = T("want")
-    if PROGRAM_IMAGE_PATH.exists():
-        with PROGRAM_IMAGE_PATH.open("rb") as photo:
-            await query.message.reply_photo(
-                photo=photo,
-                caption=caption,
-                reply_markup=reply_markup
-            )
-    else:
-        await query.message.reply_text(
-            caption,
-            reply_markup=reply_markup
-        )
+    await send_block(context.bot, query.message.chat_id, "want", T("want"), reply_markup)
 
 
 async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -589,13 +625,10 @@ async def handle_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await message.reply_text(
-        T("questions_reply"),
-        reply_markup=reply_markup
-    )
+    await send_block(context.bot, message.chat_id, "questions_reply", T("questions_reply"), reply_markup)
 
 
-async def send_payment_block(query, context: ContextTypes.DEFAULT_TYPE, text: str):
+async def send_payment_block(query, context: ContextTypes.DEFAULT_TYPE, text: str, key: str = "offer_agreement"):
     user = query.from_user
     db.update_user_state(user.id, user.username or user.first_name, "payment")
 
@@ -618,10 +651,7 @@ async def send_payment_block(query, context: ContextTypes.DEFAULT_TYPE, text: st
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
 
-        await query.message.reply_text(
-            text,
-            reply_markup=reply_markup
-        )
+        await send_block(context.bot, query.message.chat_id, key, text, reply_markup)
 
         schedule_retargeting(context, user.id)
 
@@ -672,10 +702,7 @@ async def funnel_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await query.message.reply_text(
-        T("details"),
-        reply_markup=reply_markup
-    )
+    await send_block(context.bot, query.message.chat_id, "details", T("details"), reply_markup)
 
 
 async def funnel_back_to_want(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -691,10 +718,7 @@ async def funnel_back_to_want(update: Update, context: ContextTypes.DEFAULT_TYPE
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await query.message.reply_text(
-        T("want"),
-        reply_markup=reply_markup
-    )
+    await send_block(context.bot, query.message.chat_id, "want", T("want"), reply_markup)
 
 
 async def funnel_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -721,10 +745,7 @@ async def funnel_doubt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await query.message.reply_text(
-        T("details"),
-        reply_markup=reply_markup
-    )
+    await send_block(context.bot, query.message.chat_id, "details", T("details"), reply_markup)
 
 
 # Шаги ретаргетинга: kind задачи -> (задержка, ключ текста, клавиатура)
@@ -779,11 +800,7 @@ async def _run_retarget_step(context: ContextTypes.DEFAULT_TYPE, kind: str, user
         return
 
     try:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=T(kind),
-            reply_markup=_retarget_keyboard(kind),
-        )
+        await send_block(context.bot, user_id, kind, T(kind), _retarget_keyboard(kind))
         logger.info("Отправлено напоминание %s пользователю %s", kind, user_id)
     except Exception as e:
         logger.warning("Не удалось отправить напоминание %s пользователю %s: %s", kind, user_id, e)
@@ -1056,15 +1073,23 @@ async def edit_texts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ У вас нет доступа к этой команде")
         return
 
+    def label(key: str) -> str:
+        parts = []
+        if block_photo(key) is not None:
+            parts.append("🖼")
+        if key in TEXT_OVERRIDES:
+            parts.append("✏️")
+        parts.append(key)
+        if key in TEXT_OVERRIDES:
+            parts.append("(изменён)")
+        return " ".join(parts)
+
     keyboard = [
-        [InlineKeyboardButton(
-            f"✏️ {key} (изменён)" if key in TEXT_OVERRIDES else key,
-            callback_data=f"edittext_{key}",
-        )]
+        [InlineKeyboardButton(label(key), callback_data=f"edittext_{key}")]
         for key in DEFAULT_TEXTS
     ]
     await update.message.reply_text(
-        "Выберите текст для редактирования:",
+        "Выберите блок для редактирования (🖼 — с фото):",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
@@ -1078,17 +1103,89 @@ async def edit_text_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     key = query.data.removeprefix("edittext_")
+    if key not in DEFAULT_TEXTS:
+        return
     context.user_data["awaiting_text_key"] = key
+    context.user_data.pop("awaiting_photo_key", None)
 
-    buttons = []
+    photo = block_photo(key)
+    buttons = [[InlineKeyboardButton(
+        "🖼 Заменить фото" if photo is not None else "🖼 Добавить фото",
+        callback_data=f"setphoto_{key}",
+    )]]
+    if photo is not None:
+        buttons.append([InlineKeyboardButton("🗑 Убрать фото", callback_data=f"delphoto_{key}")])
     if key in TEXT_OVERRIDES:
-        buttons.append([InlineKeyboardButton("↩️ Сбросить к исходному", callback_data=f"reset_{key}")])
+        buttons.append([InlineKeyboardButton("↩️ Сбросить текст к исходному", callback_data=f"reset_{key}")])
+
+    if photo is not None:
+        await send_block(context.bot, query.message.chat_id, key, f"Текущее фото блока «{key}».")
 
     await query.message.reply_text(
         f"Текущий текст «{key}»:\n\n{T(key)}\n\n"
         "Отправьте следующим сообщением новый текст для этого блока.",
-        reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+        reply_markup=InlineKeyboardMarkup(buttons),
     )
+
+
+async def set_photo_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ждать от админа фото для выбранного блока."""
+    query = update.callback_query
+    user = update.effective_user
+    await query.answer()
+    if not is_admin(user.id):
+        return
+
+    key = query.data.removeprefix("setphoto_")
+    if key not in DEFAULT_TEXTS:
+        return
+    context.user_data["awaiting_photo_key"] = key
+    context.user_data.pop("awaiting_text_key", None)
+    await query.message.reply_text(
+        f"Пришлите следующим сообщением фото для блока «{key}» "
+        "(как фото, не файлом)."
+        + (f"\n\n⚠️ Текст блока длиннее {CAPTION_LIMIT} символов — фото уйдёт "
+           "отдельным сообщением перед текстом." if len(T(key)) > CAPTION_LIMIT else "")
+    )
+
+
+async def handle_admin_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сохранить присланное админом фото для блока, выбранного в /edittexts."""
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message or not message.photo:
+        return
+    key = context.user_data.get("awaiting_photo_key")
+    if not key or not is_admin(user.id):
+        return
+
+    file_id = message.photo[-1].file_id  # самое большое разрешение
+    db.set_media(key, file_id)
+    MEDIA_OVERRIDES[key] = file_id
+    context.user_data.pop("awaiting_photo_key", None)
+    await message.reply_text(f"✅ Фото для блока «{key}» обновлено.")
+
+
+async def delete_photo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Убрать фото у блока (включая дефолтную картинку из репозитория)."""
+    query = update.callback_query
+    user = update.effective_user
+    await query.answer()
+    if not is_admin(user.id):
+        return
+
+    key = query.data.removeprefix("delphoto_")
+    if key not in DEFAULT_TEXTS:
+        return
+    if key in DEFAULT_MEDIA:
+        # Пустой file_id перекрывает дефолтную картинку.
+        db.set_media(key, "")
+        MEDIA_OVERRIDES[key] = ""
+    else:
+        db.reset_media(key)
+        MEDIA_OVERRIDES.pop(key, None)
+    context.user_data.pop("awaiting_photo_key", None)
+    await query.message.reply_text(f"✅ Фото у блока «{key}» убрано.")
 
 
 async def reset_text_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1854,6 +1951,9 @@ def main():
     global TEXT_OVERRIDES
     TEXT_OVERRIDES = db.get_all_texts()
     logger.info("Загружено переопределений текста: %s", len(TEXT_OVERRIDES))
+    MEDIA_OVERRIDES.clear()
+    MEDIA_OVERRIDES.update(db.get_all_media())
+    logger.info("Загружено фото блоков: %s", len(MEDIA_OVERRIDES))
 
     mode = "ТЕСТОВЫЙ" if ROBOKASSA_TEST_MODE else "БОЕВОЙ"
     logger.info("Режим Robokassa: %s", mode)
@@ -1875,6 +1975,8 @@ def main():
     application.add_handler(CommandHandler("edittexts", edit_texts_cmd))
     application.add_handler(CallbackQueryHandler(edit_text_pick, pattern="^edittext_"))
     application.add_handler(CallbackQueryHandler(reset_text_cmd, pattern="^reset_"))
+    application.add_handler(CallbackQueryHandler(set_photo_pick, pattern="^setphoto_"))
+    application.add_handler(CallbackQueryHandler(delete_photo_cmd, pattern="^delphoto_"))
     application.add_handler(ChatJoinRequestHandler(handle_join_request))
     application.add_handler(CallbackQueryHandler(funnel_story2, pattern="^funnel_story2$"))
     application.add_handler(CallbackQueryHandler(funnel_story3, pattern="^funnel_story3$"))
@@ -1923,6 +2025,9 @@ def main():
             filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
             handle_user_message,
         )
+    )
+    application.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, handle_admin_photo)
     )
     application.add_error_handler(global_error_handler)
 

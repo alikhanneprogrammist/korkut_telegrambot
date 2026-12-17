@@ -796,6 +796,35 @@ class Database:
             s.execute(sa.text("DELETE FROM bot_texts WHERE key = :key"), {"key": key})
         logger.info("Текст '%s' сброшен к исходному", key)
 
+    def get_all_media(self) -> Dict[str, str]:
+        """Фото блоков воронки: key -> file_id ("" = фото убрано)."""
+        with self.Session() as s:
+            rows = s.execute(sa.text("SELECT key, file_id FROM bot_media")).all()
+        return {key: file_id for key, file_id in rows}
+
+    def set_media(self, key: str, file_id: str):
+        """Upsert фото блока. Пустой file_id означает «без фото»."""
+        with self.Session() as s, s.begin():
+            s.execute(
+                sa.text(
+                    """
+                    INSERT INTO bot_media (key, file_id)
+                    VALUES (:key, :file_id)
+                    ON CONFLICT (key) DO UPDATE
+                    SET file_id = EXCLUDED.file_id,
+                        updated_at = now()
+                    """
+                ),
+                {"key": key, "file_id": file_id},
+            )
+        logger.info("Фото блока '%s' обновлено администратором", key)
+
+    def reset_media(self, key: str):
+        """Удалить переопределение фото, вернув дефолт из кода."""
+        with self.Session() as s, s.begin():
+            s.execute(sa.text("DELETE FROM bot_media WHERE key = :key"), {"key": key})
+        logger.info("Фото блока '%s' сброшено к исходному", key)
+
     def close(self):
         """Закрыть соединение."""
         self.engine.dispose()
